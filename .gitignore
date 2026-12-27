@@ -1,0 +1,63 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+*.egg-info/
+.eggs/
+wheels/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Node and React
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Test output and logs
+coverage/
+test-results/
+playwright-report/
+*.log
+logs/
+
+# Local application data (contains password hashes and connector secrets)
+.data/
+*.sqlite
+*.sqlite3
+*.db
+
+# Infrastructure state
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Editors, tools and operating system
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+.aistudio/
+.DS_Store
+Thumbs.db

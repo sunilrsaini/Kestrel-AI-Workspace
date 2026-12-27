@@ -1,0 +1,11 @@
+# Local development only. The port listens on localhost.
+services:
+  normal_rag:
+    build: .
+    ports: ["127.0.0.1:8100:8000"]
+    environment:
+      KESTREL_INTERNAL_PUBLIC_KEY: ${KESTREL_INTERNAL_PUBLIC_KEY:-}
+      KESTREL_LLM_PROVIDER: ${KESTREL_LLM_PROVIDER:-echo}
+      KESTREL_LLM_BASE_URL: ${KESTREL_LLM_BASE_URL:-}
+      KESTREL_LLM_API_KEY: ${KESTREL_LLM_API_KEY:-}
+      KESTREL_LLM_MODEL: ${KESTREL_LLM_MODEL:-}

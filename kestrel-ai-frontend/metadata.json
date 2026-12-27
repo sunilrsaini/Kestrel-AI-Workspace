@@ -1,0 +1,8 @@
+{
+  "name": "Kestrel AI Workspace",
+  "description": "Enterprise AI chatbot workspace with source-grounded citations, real-time WebSocket notifications, and permission-aware administration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
