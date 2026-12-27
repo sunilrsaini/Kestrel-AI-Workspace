@@ -8,6 +8,7 @@ from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
+from app.db.database import Database
 from app.llm.factory import create_llm_client
 from app.orchestrator.orchestrator import Orchestrator
 from app.repositories.base import DocumentRepository
@@ -38,7 +39,13 @@ def create_app(
                     max_output_tokens=settings.llm_max_output_tokens,
                 )
             )
-            yield
+            database = Database(settings) if settings.database_url.get_secret_value() else None
+            app.state.database = database
+            try:
+                yield
+            finally:
+                if database:
+                    await database.close()
 
     app = FastAPI(title=settings.service_name, lifespan=lifespan)
     app.state.settings = settings

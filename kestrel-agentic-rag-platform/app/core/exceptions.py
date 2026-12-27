@@ -18,6 +18,11 @@ class ConfigurationError(AppError):
     title = "Service not configured"
 
 
+class DatabaseUnavailableError(AppError):
+    status_code = 503
+    title = "Database unavailable"
+
+
 class LLMError(AppError):
     status_code = 502
     title = "Model request failed"

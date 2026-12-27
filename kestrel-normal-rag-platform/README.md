@@ -63,6 +63,16 @@ Set `KESTREL_INTERNAL_PUBLIC_KEY` to the Application Server's public key.
 `openai_compatible` or `gemini`. Configure the model and credentials for the
 selected provider; Gemini sends data to an external service.
 
+## PostgreSQL connections
+
+All three services share one PostgreSQL server (14 or newer). Set `KESTREL_DATABASE_URL`, for example
+`postgresql://user:password@host:5432/kestrel`. Without it nothing connects. Pool limits and timeouts
+(`KESTREL_DB_*`) are in [`app/core/config.py`](app/core/config.py). Use
+`async with database.session() as session:` for all access, and never call a model or stream a
+response inside that block. See the
+[Agentic RAG guide](../kestrel-agentic-rag-platform/README.md#postgresql-connections) for each setting
+and how to size the pools.
+
 The document repository is an in-memory development implementation that starts
 empty. Production search, ingestion, reranking, live connectors, cancellation,
 and compare endpoints are not implemented. This is a starter, not a

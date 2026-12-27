@@ -117,6 +117,31 @@ uvicorn app.main:app --reload --port 8100
 `gemini` sends questions and evidence to an external service. Use `openai_compatible` with a
 self-hosted model to keep data on premises.
 
+## PostgreSQL connections
+
+All three services share one PostgreSQL server (14 or newer). Set `KESTREL_DATABASE_URL`, for example
+`postgresql://user:password@host:5432/kestrel`. Without it nothing connects. Defaults are in
+[`app/core/config.py`](app/core/config.py); override them with environment variables.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `DB_POOL_SIZE` | 5 | Connections a process keeps for reuse |
+| `DB_MAX_OVERFLOW` | 5 | Extra connections for bursts, closed when returned |
+| `DB_POOL_TIMEOUT_SECONDS` | 10 | Wait for a free connection, then answer 503 |
+| `DB_CONNECT_TIMEOUT_SECONDS` | 10 | Wait to open a connection |
+| `DB_POOL_RECYCLE_SECONDS` | 1800 | Replace older connections |
+| `DB_IDLE_TIMEOUT_SECONDS` | 300 | PostgreSQL closes connections idle this long |
+| `DB_STATEMENT_TIMEOUT_SECONDS` | 30 | PostgreSQL cancels longer queries |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS` | 60 | PostgreSQL ends abandoned transactions |
+
+- Use `async with database.session() as session:` for all access, and keep the block short. Never call
+  a model or stream a response inside it.
+- Keep the sum over all services of `processes × (pool size + overflow)` below the server's
+  `max_connections`, leaving room for migrations and administrators.
+- `/health/ready` runs `SELECT 1`, so frequent probes keep one connection open per process.
+- Behind PgBouncer, set the three PostgreSQL-enforced timeouts to `0` and configure them there.
+  PgBouncer transaction mode also needs asyncpg's prepared statement cache turned off.
+
 ## Add an LLM provider
 
 1. Create a class in `app/llm/providers` that subclasses `BaseLLMClient` and implements `_stream`.

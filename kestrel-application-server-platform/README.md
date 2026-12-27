@@ -1,8 +1,26 @@
 # Kestrel Application Server Platform
 
-Independent application-server project. This is a folder-structure starter:
-routes, database access, authentication, service clients and business features
-are not implemented yet.
+Independent application-server project. It has only an app factory, health checks and
+PostgreSQL connection management; business routes, authentication, service clients and
+business features are not implemented yet.
+
+## Run (PowerShell)
+
+```powershell
+python -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+uvicorn app.main:app --reload --port 8000
+```
+
+## PostgreSQL connections
+
+All three services share one PostgreSQL server (14 or newer). Set `KESTREL_DATABASE_URL`, for example
+`postgresql://user:password@host:5432/kestrel`. Without it nothing connects. Pool limits and timeouts
+(`KESTREL_DB_*`) are in [`app/core/config.py`](app/core/config.py). Use
+`async with database.session() as session:` for all access, and never call a model or stream a
+response inside that block. See the
+[Agentic RAG guide](../kestrel-agentic-rag-platform/README.md#postgresql-connections) for each setting
+and how to size the pools.
 
 ## Architecture boundary
 

@@ -5,6 +5,7 @@ from fastapi import Depends, Header, Request
 from app.core.config import Settings
 from app.core.exceptions import AuthenticationError
 from app.core.security import verify_context
+from app.db.database import Database
 from app.schemas.context import InternalContext
 from app.services.answer_service import AnswerService
 
@@ -15,6 +16,10 @@ def get_app_settings(request: Request) -> Settings:
 
 def get_answer_service(request: Request) -> AnswerService:
     return request.app.state.answer_service
+
+
+def get_database(request: Request) -> Database | None:
+    return request.app.state.database
 
 
 def get_context(
