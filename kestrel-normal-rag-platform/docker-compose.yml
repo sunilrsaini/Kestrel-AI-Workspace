@@ -1,12 +1,27 @@
-# Local development only. The port listens on localhost.
+# Local development only. Ports listen on localhost.
 services:
+  chromadb:
+    image: chromadb/chroma:latest
+    ports: ["127.0.0.1:8200:8000"]
+    volumes:
+      - chroma_normal_data:/chroma/chroma
+
   normal_rag:
     build: .
+    depends_on: [chromadb]
     ports: ["127.0.0.1:8100:8000"]
     environment:
       KESTREL_INTERNAL_PUBLIC_KEY: ${KESTREL_INTERNAL_PUBLIC_KEY:-}
       KESTREL_LLM_PROVIDER: ${KESTREL_LLM_PROVIDER:-echo}
-      KESTREL_LLM_BASE_URL: ${KESTREL_LLM_BASE_URL:-}
-      KESTREL_LLM_API_KEY: ${KESTREL_LLM_API_KEY:-}
-      KESTREL_LLM_MODEL: ${KESTREL_LLM_MODEL:-}
+      KESTREL_LLM_PROVIDER_PRIORITY: ${KESTREL_LLM_PROVIDER_PRIORITY:-["openai","gemini"]}
+      KESTREL_EMBEDDING_PROVIDER_PRIORITY: ${KESTREL_EMBEDDING_PROVIDER_PRIORITY:-["openai","gemini"]}
+      KESTREL_OPENAI_API_KEY: ${KESTREL_OPENAI_API_KEY:-}
+      KESTREL_GEMINI_API_KEY: ${KESTREL_GEMINI_API_KEY:-}
+      KESTREL_VECTOR_STORE_PRIORITY: ${KESTREL_VECTOR_STORE_PRIORITY:-["chromadb","qdrant","elasticsearch"]}
+      KESTREL_CHROMADB_URL: ${KESTREL_CHROMADB_URL:-http://chromadb:8000}
+      KESTREL_QDRANT_URL: ${KESTREL_QDRANT_URL:-}
+      KESTREL_ELASTICSEARCH_URL: ${KESTREL_ELASTICSEARCH_URL:-}
       KESTREL_DATABASE_URL: ${KESTREL_DATABASE_URL:-}
+
+volumes:
+  chroma_normal_data:

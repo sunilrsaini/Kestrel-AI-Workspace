@@ -5,14 +5,19 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.api.router import api_router
+from app.connectors.registry import ConnectorRegistry
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
 from app.db.database import Database
+from app.ingestion.parsing.router import DocumentParser
+from app.ingestion.pipeline import IngestionPipeline
+from app.llm.embeddings import create_embedding_client
 from app.llm.factory import create_llm_client
+from app.llm.vision import create_vision_client
 from app.orchestrator.orchestrator import Orchestrator
 from app.repositories.base import DocumentRepository
-from app.repositories.in_memory import InMemoryDocumentRepository
+from app.repositories.factory import create_document_repository
 from app.services.answer_service import AnswerService
 from app.services.retrieval_service import RetrievalService
 
@@ -29,15 +34,28 @@ def create_app(
         # One pooled HTTP client for the whole process.
         async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as http:
             llm = create_llm_client(settings, http)
-            retrieval = RetrievalService(
-                repository or InMemoryDocumentRepository(), settings.retrieval_top_k
-            )
+            embeddings = create_embedding_client(settings, http)
+            vision = create_vision_client(settings, http)
+            repo = repository or create_document_repository(settings, http, embeddings)
+
+            retrieval = RetrievalService(repo, settings.retrieval_top_k)
             app.state.answer_service = AnswerService(
                 Orchestrator(
                     retrieval,
                     llm,
                     max_output_tokens=settings.llm_max_output_tokens,
                 )
+            )
+            app.state.ingestion_pipeline = IngestionPipeline(
+                settings=settings,
+                connectors=ConnectorRegistry(http),
+                parser=DocumentParser(
+                    max_file_bytes=settings.ingestion_max_file_bytes,
+                    parse_images=settings.ingestion_parse_images,
+                    vision_client=vision,
+                ),
+                embeddings=embeddings,
+                repository=repo,
             )
             database = Database(settings) if settings.database_url.get_secret_value() else None
             app.state.database = database

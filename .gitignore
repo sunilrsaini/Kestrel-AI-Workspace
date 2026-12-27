@@ -61,3 +61,4 @@ logs/
 .aistudio/
 .DS_Store
 Thumbs.db
+.github/

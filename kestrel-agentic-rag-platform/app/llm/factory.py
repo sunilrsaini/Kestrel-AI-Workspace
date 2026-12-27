@@ -6,12 +6,15 @@ from app.llm.base import BaseLLMClient
 from app.llm.providers.echo import EchoClient
 from app.llm.providers.gemini import GeminiClient
 from app.llm.providers.openai_compatible import OpenAICompatibleClient
+from app.llm.providers.priority import PriorityLLMClient
 
 # To add a provider: subclass BaseLLMClient and register it here.
 PROVIDERS: dict[str, type[BaseLLMClient]] = {
     "echo": EchoClient,
     "gemini": GeminiClient,
+    "openai": OpenAICompatibleClient,
     "openai_compatible": OpenAICompatibleClient,
+    "priority": PriorityLLMClient,
 }
 
 

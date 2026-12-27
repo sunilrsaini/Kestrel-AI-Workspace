@@ -17,7 +17,8 @@ class OpenAICompatibleClient(BaseLLMClient):
         if not settings.llm_base_url or not settings.llm_model:
             raise ConfigurationError("llm_base_url and llm_model are required.")
         self._http = http
-        self._url = f"{settings.llm_base_url.rstrip('/')}/v1/chat/completions"
+        base = settings.llm_base_url.rstrip("/")
+        self._url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
         self._model = settings.llm_model
         key = settings.llm_api_key.get_secret_value()
         self._headers = {"Authorization": f"Bearer {key}"} if key else {}
