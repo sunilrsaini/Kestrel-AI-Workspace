@@ -1,10 +1,10 @@
 # Local development only. Ports listen on localhost.
 services:
   chromadb:
-    image: chromadb/chroma:latest
+    image: chromadb/chroma:1.5.9
     ports: ["127.0.0.1:8200:8000"]
     volumes:
-      - chroma_normal_data:/chroma/chroma
+      - chroma_normal_data:/data
 
   normal_rag:
     build: .
@@ -12,7 +12,8 @@ services:
     ports: ["127.0.0.1:8100:8000"]
     environment:
       KESTREL_INTERNAL_PUBLIC_KEY: ${KESTREL_INTERNAL_PUBLIC_KEY:-}
-      KESTREL_LLM_PROVIDER: ${KESTREL_LLM_PROVIDER:-echo}
+      KESTREL_LLM_PROVIDER: ${KESTREL_LLM_PROVIDER:-auto}
+      KESTREL_CONNECTORS: ${KESTREL_CONNECTORS:-[]}
       KESTREL_LLM_PROVIDER_PRIORITY: ${KESTREL_LLM_PROVIDER_PRIORITY:-["openai","gemini"]}
       KESTREL_EMBEDDING_PROVIDER_PRIORITY: ${KESTREL_EMBEDDING_PROVIDER_PRIORITY:-["openai","gemini"]}
       KESTREL_OPENAI_API_KEY: ${KESTREL_OPENAI_API_KEY:-}

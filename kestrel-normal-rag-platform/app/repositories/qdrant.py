@@ -5,10 +5,11 @@ from app.core.exceptions import ConfigurationError
 from app.ingestion.chunking.chunker import DocumentChunk
 from app.llm.embeddings import BaseEmbeddingClient
 from app.models.document import Document
-from app.repositories.base import DocumentRepository
+from app.repositories.base import VectorStore
+from app.retrieval.hybrid import bm25_rank, reciprocal_rank_fusion
 
 
-class QdrantDocumentRepository(DocumentRepository):
+class QdrantDocumentRepository(VectorStore):
     """Async REST client for Qdrant with payload pre-filtering and batch upsert."""
 
     store_name = "qdrant"
@@ -27,6 +28,8 @@ class QdrantDocumentRepository(DocumentRepository):
         self._collection = settings.qdrant_collection
         self._embeddings = embedding_client
         self._timeout = settings.vector_store_timeout_seconds
+        self._hybrid_enabled = settings.hybrid_search_enabled
+        self._rrf_k = settings.hybrid_rrf_k
         key = settings.qdrant_api_key.get_secret_value()
         self._headers = {"api-key": key} if key else {}
         self._initialized = False
@@ -44,6 +47,14 @@ class QdrantDocumentRepository(DocumentRepository):
                 timeout=self._timeout,
             )
             create_resp.raise_for_status()
+            for field in ("tenant", "source_id", "document_id"):
+                index_resp = await self._http.put(
+                    f"{url}/index?wait=true",
+                    headers=self._headers,
+                    json={"field_name": field, "field_schema": "keyword"},
+                    timeout=self._timeout,
+                )
+                index_resp.raise_for_status()
         else:
             resp.raise_for_status()
         self._initialized = True
@@ -76,10 +87,62 @@ class QdrantDocumentRepository(DocumentRepository):
                 for c, vec in zip(batch_c, batch_e, strict=False)
             ]
             resp = await self._http.put(
-                url, headers=self._headers, json={"points": points}, timeout=self._timeout
+                f"{url}?wait=true",
+                headers=self._headers,
+                json={"points": points},
+                timeout=self._timeout,
             )
             resp.raise_for_status()
         return len(chunks)
+
+    async def delete_stale(
+        self, *, tenant: str, source_id: str, document_id: str, keep_ids: list[str]
+    ) -> None:
+        selector: dict = {
+            "must": [
+                {"key": "tenant", "match": {"value": tenant}},
+                {"key": "source_id", "match": {"value": source_id}},
+                {"key": "document_id", "match": {"value": document_id}},
+            ]
+        }
+        if keep_ids:
+            selector["must_not"] = [{"has_id": keep_ids}]
+        resp = await self._http.post(
+            f"{self._base}/collections/{self._collection}/points/delete?wait=true",
+            headers=self._headers,
+            json={"filter": selector},
+            timeout=self._timeout,
+        )
+        if resp.status_code != 404:
+            resp.raise_for_status()
+
+    async def list_document_ids(self, *, tenant: str, source_id: str) -> set[str]:
+        body: dict = {
+            "filter": {
+                "must": [
+                    {"key": "tenant", "match": {"value": tenant}},
+                    {"key": "source_id", "match": {"value": source_id}},
+                ]
+            },
+            "limit": 1000,
+            "with_payload": ["document_id"],
+        }
+        found: set[str] = set()
+        while True:
+            resp = await self._http.post(
+                f"{self._base}/collections/{self._collection}/points/scroll",
+                headers=self._headers,
+                json=body,
+                timeout=self._timeout,
+            )
+            if resp.status_code == 404:
+                return found
+            resp.raise_for_status()
+            result = resp.json()["result"]
+            found.update(str(point["payload"]["document_id"]) for point in result["points"])
+            if result.get("next_page_offset") is None:
+                return found
+            body["offset"] = result["next_page_offset"]
 
     async def search(
         self,
@@ -101,20 +164,21 @@ class QdrantDocumentRepository(DocumentRepository):
         if document_ids:
             must.append({"key": "document_id", "match": {"any": sorted(document_ids)}})
 
+        dense_limit = max(limit * 3, limit) if self._hybrid_enabled else limit
         resp = await self._http.post(
             f"{self._base}/collections/{self._collection}/points/query",
             headers=self._headers,
             json={
                 "query": query_vec,
                 "filter": {"must": must},
-                "limit": limit,
+                "limit": dense_limit,
                 "with_payload": True,
             },
             timeout=self._timeout,
         )
         resp.raise_for_status()
         points = resp.json().get("result", {}).get("points", [])
-        return [
+        dense_results = [
             Document(
                 id=str(p["payload"].get("document_id", "")),
                 tenant=str(p["payload"].get("tenant", tenant)),
@@ -125,3 +189,41 @@ class QdrantDocumentRepository(DocumentRepository):
             for p in points
             if p.get("payload")
         ]
+
+        if not self._hybrid_enabled:
+            return dense_results[:limit]
+
+        lexical_pool = await self._fetch_lexical_pool(must, tenant)
+        if not lexical_pool:
+            return dense_results[:limit]
+        bm25_results = bm25_rank(query, lexical_pool, limit=dense_limit)
+        if not bm25_results:
+            return dense_results[:limit]
+        return reciprocal_rank_fusion(dense_results, bm25_results, k=self._rrf_k, limit=limit)
+
+    async def _fetch_lexical_pool(
+        self, must: list[dict], tenant: str, max_rows: int = 1000
+    ) -> list[Document]:
+        try:
+            resp = await self._http.post(
+                f"{self._base}/collections/{self._collection}/points/scroll",
+                headers=self._headers,
+                json={"filter": {"must": must}, "limit": max_rows, "with_payload": True},
+                timeout=self._timeout,
+            )
+            if resp.status_code != 200:
+                return []
+            points = resp.json().get("result", {}).get("points", [])
+            return [
+                Document(
+                    id=str(p["payload"].get("document_id", "")),
+                    tenant=str(p["payload"].get("tenant", tenant)),
+                    source_id=str(p["payload"].get("source_id", "")),
+                    title=str(p["payload"].get("title", "")),
+                    content=str(p["payload"].get("content", "")),
+                )
+                for p in points
+                if p.get("payload")
+            ]
+        except Exception as exc:
+            return []

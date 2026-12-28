@@ -59,9 +59,51 @@ uvicorn app.main:app --reload --port 8100
 ```
 
 Set `KESTREL_INTERNAL_PUBLIC_KEY` to the Application Server's public key.
-`KESTREL_LLM_PROVIDER` selects `echo` (offline development default),
-`openai_compatible` or `gemini`. Configure the model and credentials for the
-selected provider; Gemini sends data to an external service.
+`KESTREL_LLM_PROVIDER` is `auto` by default: it follows `KESTREL_LLM_PROVIDER_PRIORITY` when an OpenAI
+or Gemini key is set and otherwise answers with the `echo` stub. It can also name one provider (`echo`,
+`openai_compatible` or `gemini`), configured with `KESTREL_LLM_*`. OpenAI and Gemini use their own
+`KESTREL_OPENAI_API_KEY` and `KESTREL_GEMINI_API_KEY`, and send data to an external service.
+
+## Ingestion
+
+`POST /internal/v1/ingest` with `{"run_id": "...", "source_ids": [], "file_ids": []}` downloads, parses,
+chunks, embeds and stores files. The signed context needs the `knowledge:ingest` permission and must list
+the sources in `allowed_source_ids`.
+
+Datasources are configured by operators in `KESTREL_CONNECTORS`, never sent by callers:
+
+```json
+[
+  {"tenant": "t1", "source_id": "hr", "type": "local", "settings": {"root_path": "/data/hr"}},
+  {"tenant": "t1", "source_id": "wiki", "type": "confluence",
+   "settings": {"base_url": "https://gateway.example/api", "api_token": "...",
+                "allowed_download_hosts": "files.example"}}
+]
+```
+
+- `s3`, `azure_blob`, `sharepoint`, `confluence` and `database` expect a REST file gateway
+  (`GET /files`, `GET /files/{id}/content`). Native service APIs are not implemented, and the list must
+  not be paginated.
+- `sync_deletions` removes files that the source no longer lists. It is on for `local` only by default.
+- Supported: text, Markdown, HTML, XML, YAML, JSON, CSV/TSV, XLSX, DOCX, PPTX, PDF, EML (with
+  attachments) and PNG/JPEG/WebP/GIF. Other types, including `.doc`, `.xls`, `.ppt` and `.msg`, are
+  reported and skipped.
+- PDF, DOCX, PPTX and HTML use the open-source `unstructured` package directly. The existing parsers
+  retain email attachments, spreadsheet rows and other formats; PDFium extracts PDF images and renders
+  scanned pages for the configured vision client. If images cannot be read, ingestion reports an
+  incomplete document and keeps its previous indexed chunks.
+- `KESTREL_PARSER_BACKEND=auto` uses Unstructured for these formats and reports a warning if it must
+  fall back to the basic parser. Set it to `unstructured` to fail instead, or `native` for the basic
+  parsers. `KESTREL_UNSTRUCTURED_STRATEGY=fast` is the default for PDFs. Other strategies may require
+  separate OCR tools and model downloads; they are not included in the Docker image.
+- Unstructured's PDF dependencies on Windows currently support Python 3.12, not 3.13; the Docker image
+  uses Python 3.12. Unstructured and PDFium have permissive open-source licences, but review their
+  dependency and model licences before deployment.
+- **Vector store:** the first entry of `KESTREL_VECTOR_STORE_PRIORITY` with a URL is used. **Embeddings:**
+  the first of `KESTREL_EMBEDDING_PROVIDER_PRIORITY` with a key. Neither fails over at run time, because
+  a second store or model cannot see the first one's data. Changing the model starts a new, empty
+  collection, so run ingestion again.
+- Ingestion runs inside the request. Ingest large sources in small `file_ids` batches.
 
 ## PostgreSQL connections
 
@@ -73,7 +115,7 @@ response inside that block. See the
 [Agentic RAG guide](../kestrel-agentic-rag-platform/README.md#postgresql-connections) for each setting
 and how to size the pools.
 
-The document repository is an in-memory development implementation that starts
-empty. Production search, ingestion, reranking, live connectors, cancellation,
-and compare endpoints are not implemented. This is a starter, not a
+Without a vector store URL, the document repository is in memory and starts empty.
+Reranking, hybrid search for ChromaDB and Qdrant, background ingestion jobs,
+cancellation and compare endpoints are not implemented. This is a starter, not a
 production-ready deployment.

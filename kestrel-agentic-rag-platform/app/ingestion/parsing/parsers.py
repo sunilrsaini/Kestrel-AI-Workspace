@@ -1,7 +1,9 @@
 import csv
+import io
 import json
 import mimetypes
 import re
+import threading
 from email import message_from_bytes
 from email.policy import default as email_default_policy
 from pathlib import Path
@@ -9,6 +11,9 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from app.ingestion.parsing.models import ExtractedImage, ParsedDocument, ParsedSection
+
+# PDFium is not thread-safe, and parsing runs in worker threads.
+PDF_LOCK = threading.Lock()
 
 
 def _guess_mime(ext_or_name: str, default: str = "image/png") -> str:
@@ -233,39 +238,54 @@ def parse_pptx(path: Path) -> ParsedDocument:
 
 
 def parse_pdf(path: Path) -> ParsedDocument:
-    import fitz
+    """Text, embedded images and scanned pages, using PDFium (BSD/Apache licensed)."""
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as pdfium_c
 
     sections: list[ParsedSection] = []
     images: list[ExtractedImage] = []
-    seen_xrefs: set[int] = set()
 
-    with fitz.open(str(path)) as doc:
-        for page_idx, page in enumerate(doc, 1):
-            text = page.get_text("text").strip()
-            if text:
-                sections.append(
-                    ParsedSection(
-                        heading=f"{path.stem} — Page {page_idx}",
-                        text=text,
-                        location=f"page {page_idx}",
-                    )
-                )
-            for img_idx, img_info in enumerate(page.get_images(full=True), 1):
-                xref = img_info[0]
-                if xref in seen_xrefs:
-                    continue
-                seen_xrefs.add(xref)
-                extracted = doc.extract_image(xref)
-                if extracted and extracted.get("image"):
-                    ext = extracted.get("ext", "png")
-                    images.append(
-                        ExtractedImage(
-                            data=extracted["image"],
-                            mime_type=_guess_mime(ext),
+    def add_image(picture, page_idx: int, name: str) -> None:
+        buffer = io.BytesIO()
+        picture.save(buffer, format="PNG")
+        images.append(
+            ExtractedImage(
+                data=buffer.getvalue(),
+                mime_type="image/png",
+                location=f"page {page_idx}",
+                filename=name,
+            )
+        )
+
+    with PDF_LOCK:
+        document = pdfium.PdfDocument(str(path))
+        try:
+            for page_idx, page in enumerate(document, 1):
+                text = page.get_textpage().get_text_bounded().replace("\r\n", "\n").strip()
+                if text:
+                    sections.append(
+                        ParsedSection(
+                            heading=f"{path.stem} — Page {page_idx}",
+                            text=text,
                             location=f"page {page_idx}",
-                            filename=f"pdf_p{page_idx}_img{img_idx}.{ext}",
                         )
                     )
+                objects = list(
+                    page.get_objects(
+                        filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE, pdfium_c.FPDF_PAGEOBJ_PATH]
+                    )
+                )
+                # A page with almost no text is a scan or a drawing: read it as one image.
+                if len(text) < 20 and objects:
+                    picture = page.render(scale=150 / 72).to_pil()
+                    add_image(picture, page_idx, f"pdf_p{page_idx}.png")
+                    continue
+                for number, item in enumerate(objects, 1):
+                    if item.type == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                        picture = item.get_bitmap(render=False).to_pil()
+                        add_image(picture, page_idx, f"pdf_p{page_idx}_img{number}.png")
+        finally:
+            document.close()
 
     return ParsedDocument(
         title=path.stem,
@@ -295,6 +315,7 @@ def parse_email(path: Path) -> ParsedDocument:
     body_parts: list[str] = [header_block]
     images: list[ExtractedImage] = []
     attachments: list[str] = []
+    files: list[tuple[str, bytes]] = []
 
     for part in msg.walk():
         if part.is_multipart():
@@ -318,6 +339,7 @@ def parse_email(path: Path) -> ParsedDocument:
         elif "attachment" in disp:
             if fname := part.get_filename():
                 attachments.append(fname)
+                files.append((fname, payload))
         elif ctype == "text/plain":
             body_parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
         elif ctype == "text/html":
@@ -333,6 +355,7 @@ def parse_email(path: Path) -> ParsedDocument:
         sections=[ParsedSection(heading=subject, text="\n\n".join(p for p in body_parts if p.strip()))],
         images=images,
         metadata={"format": "eml", "image_count": str(len(images))},
+        attachments=files,
     )
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 from abc import ABC, abstractmethod
 
 import httpx
@@ -45,12 +46,13 @@ async def _post_with_retry(
 
 class BaseEmbeddingClient(ABC):
     provider_name: str
+    model: str = ""
     max_input_tokens: int
     dimensions: int
 
     @abstractmethod
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        """Generate normalized embedding vectors for a batch of texts."""
+        """Generate unit-length embedding vectors for a batch of documents."""
 
     async def embed_query(self, text: str) -> list[float]:
         """Generate a single embedding vector for a search query."""
@@ -58,17 +60,22 @@ class BaseEmbeddingClient(ABC):
         return vectors[0]
 
 
+def _normalize(vector: list[float]) -> list[float]:
+    length = math.sqrt(sum(value * value for value in vector))
+    return [value / length for value in vector] if length else vector
+
+
 class OpenAIEmbeddingClient(BaseEmbeddingClient):
     provider_name = "openai"
     max_input_tokens = 8192
 
     def __init__(self, settings: Settings, http: httpx.AsyncClient) -> None:
-        key = settings.openai_api_key.get_secret_value() or settings.llm_api_key.get_secret_value()
+        key = settings.openai_api_key.get_secret_value()
         if not key:
             raise ConfigurationError("openai_api_key is required for OpenAI embeddings.")
         self._http = http
         self._url = f"{settings.openai_base_url.rstrip('/')}/embeddings"
-        self._model = settings.openai_embedding_model
+        self.model = settings.openai_embedding_model
         self.dimensions = settings.openai_embedding_dimensions
         self._batch_size = settings.embedding_batch_size
         self._timeout = settings.embedding_timeout_seconds
@@ -86,7 +93,7 @@ class OpenAIEmbeddingClient(BaseEmbeddingClient):
         for start in range(0, len(texts), self._batch_size):
             batch = texts[start : start + self._batch_size]
             payload = {
-                "model": self._model,
+                "model": self.model,
                 "input": batch,
                 "dimensions": self.dimensions,
             }
@@ -102,7 +109,7 @@ class OpenAIEmbeddingClient(BaseEmbeddingClient):
             ordered = sorted(data.get("data", []), key=lambda item: item["index"])
             if len(ordered) != len(batch):
                 raise LLMError("OpenAI embedding response count mismatch.")
-            results.extend(item["embedding"] for item in ordered)
+            results.extend(_normalize(item["embedding"]) for item in ordered)
         return results
 
 
@@ -111,13 +118,13 @@ class GeminiEmbeddingClient(BaseEmbeddingClient):
     max_input_tokens = 2048
 
     def __init__(self, settings: Settings, http: httpx.AsyncClient) -> None:
-        key = settings.gemini_api_key.get_secret_value() or settings.llm_api_key.get_secret_value()
+        key = settings.gemini_api_key.get_secret_value()
         if not key:
             raise ConfigurationError("gemini_api_key is required for Gemini embeddings.")
         self._http = http
         base = settings.gemini_base_url.rstrip("/")
-        self._model = settings.gemini_embedding_model
-        self._batch_url = f"{base}/v1beta/models/{self._model}:batchEmbedContents"
+        self.model = settings.gemini_embedding_model
+        self._batch_url = f"{base}/v1beta/models/{self.model}:batchEmbedContents"
         self.dimensions = settings.gemini_embedding_dimensions
         self._batch_size = min(settings.embedding_batch_size, 100)
         self._timeout = settings.embedding_timeout_seconds
@@ -129,6 +136,12 @@ class GeminiEmbeddingClient(BaseEmbeddingClient):
         }
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return await self._embed(texts, "RETRIEVAL_DOCUMENT")
+
+    async def embed_query(self, text: str) -> list[float]:
+        return (await self._embed([text], "RETRIEVAL_QUERY"))[0]
+
+    async def _embed(self, texts: list[str], task_type: str) -> list[list[float]]:
         if not texts:
             return []
         results: list[list[float]] = []
@@ -137,8 +150,9 @@ class GeminiEmbeddingClient(BaseEmbeddingClient):
             payload = {
                 "requests": [
                     {
-                        "model": f"models/{self._model}",
+                        "model": f"models/{self.model}",
                         "content": {"parts": [{"text": text}]},
+                        "taskType": task_type,
                         "outputDimensionality": self.dimensions,
                     }
                     for text in batch
@@ -156,57 +170,27 @@ class GeminiEmbeddingClient(BaseEmbeddingClient):
             embeddings = data.get("embeddings", [])
             if len(embeddings) != len(batch):
                 raise LLMError("Gemini batchEmbedContents response count mismatch.")
-            results.extend(item["values"] for item in embeddings)
+            results.extend(_normalize(item["values"]) for item in embeddings)
         return results
-
-
-class PriorityEmbeddingClient(BaseEmbeddingClient):
-    """Tries configured embedding providers in priority order with automatic fallback."""
-
-    def __init__(self, clients: list[BaseEmbeddingClient]) -> None:
-        if not clients:
-            raise ConfigurationError("At least one embedding provider must be configured.")
-        self._clients = clients
-        self.provider_name = clients[0].provider_name
-        self.max_input_tokens = min(c.max_input_tokens for c in clients)
-        self.dimensions = clients[0].dimensions
-
-    @property
-    def active_providers(self) -> list[str]:
-        return [c.provider_name for c in self._clients]
-
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        if not texts:
-            return []
-        last_error: Exception | None = None
-        for client in self._clients:
-            try:
-                return await client.embed_texts(texts)
-            except Exception as exc:
-                logger.warning(
-                    "Embedding provider '%s' failed (%s); trying next priority.",
-                    client.provider_name,
-                    exc,
-                )
-                last_error = exc
-        raise LLMError(f"All embedding providers failed: {last_error}") from last_error
 
 
 def create_embedding_client(
     settings: Settings, http: httpx.AsyncClient
-) -> PriorityEmbeddingClient | None:
-    """Build a PriorityEmbeddingClient from settings, or None if no keys are configured."""
+) -> BaseEmbeddingClient | None:
+    """Return the first provider in priority order that has a key.
+
+    There is deliberately no runtime fallback: another model's vectors would not match the index.
+    """
     builders = {
         "openai": OpenAIEmbeddingClient,
         "gemini": GeminiEmbeddingClient,
     }
-    clients: list[BaseEmbeddingClient] = []
     for name in settings.embedding_provider_priority:
         builder = builders.get(name.strip().lower())
         if builder is None:
             continue
         try:
-            clients.append(builder(settings, http))
+            return builder(settings, http)
         except ConfigurationError:
             continue
-    return PriorityEmbeddingClient(clients) if clients else None
+    return None

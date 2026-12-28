@@ -4,14 +4,14 @@ import json
 import httpx
 
 from app.core.config import Settings
-from app.core.exceptions import ConfigurationError
+from app.core.exceptions import ConfigurationError, VectorStoreError
 from app.ingestion.chunking.chunker import DocumentChunk
 from app.llm.embeddings import BaseEmbeddingClient
 from app.models.document import Document
-from app.repositories.base import DocumentRepository
+from app.repositories.base import VectorStore
 
 
-class ElasticsearchDocumentRepository(DocumentRepository):
+class ElasticsearchDocumentRepository(VectorStore):
     """Async REST client for Elasticsearch supporting hybrid k-NN + BM25 search."""
 
     store_name = "elasticsearch"
@@ -82,31 +82,92 @@ class ElasticsearchDocumentRepository(DocumentRepository):
         if not chunks:
             return 0
         await self._ensure_index(len(embeddings[0]))
-        lines: list[str] = []
-        for c, vec in zip(chunks, embeddings, strict=False):
-            lines.append(json.dumps({"index": {"_index": self._index, "_id": c.chunk_id}}))
-            lines.append(
-                json.dumps(
-                    {
-                        "tenant": c.tenant,
-                        "source_id": c.source_id,
-                        "document_id": c.document_id,
-                        "title": c.title,
-                        "content": c.content,
-                        "vector": vec,
-                        "chunk_index": c.chunk_index,
-                    }
+        pairs = list(zip(chunks, embeddings, strict=True))
+        for start in range(0, len(pairs), 200):
+            lines: list[str] = []
+            for c, vec in pairs[start : start + 200]:
+                lines.append(json.dumps({"index": {"_index": self._index, "_id": c.chunk_id}}))
+                lines.append(
+                    json.dumps(
+                        {
+                            "tenant": c.tenant,
+                            "source_id": c.source_id,
+                            "document_id": c.document_id,
+                            "title": c.title,
+                            "content": c.content,
+                            "vector": vec,
+                            "chunk_index": c.chunk_index,
+                        }
+                    )
                 )
+            resp = await self._http.post(
+                f"{self._base}/_bulk?refresh=wait_for",
+                headers={**self._headers, "Content-Type": "application/x-ndjson"},
+                content="\n".join(lines) + "\n",
+                timeout=self._timeout,
             )
-        ndjson = "\n".join(lines) + "\n"
+            resp.raise_for_status()
+            # Bulk answers 200 even when individual documents are rejected.
+            if resp.json().get("errors"):
+                raise VectorStoreError("Elasticsearch rejected one or more chunks.")
+        return len(chunks)
+
+    async def delete_stale(
+        self, *, tenant: str, source_id: str, document_id: str, keep_ids: list[str]
+    ) -> None:
+        query: dict = {
+            "bool": {
+                "filter": [
+                    {"term": {"tenant": tenant}},
+                    {"term": {"source_id": source_id}},
+                    {"term": {"document_id": document_id}},
+                ]
+            }
+        }
+        if keep_ids:
+            query["bool"]["must_not"] = [{"ids": {"values": keep_ids}}]
         resp = await self._http.post(
-            f"{self._base}/_bulk",
-            headers={**self._headers, "Content-Type": "application/x-ndjson"},
-            content=ndjson,
+            f"{self._base}/{self._index}/_delete_by_query?refresh=true&conflicts=proceed",
+            headers=self._headers,
+            json={"query": query},
             timeout=self._timeout,
         )
+        if resp.status_code == 404:
+            return
         resp.raise_for_status()
-        return len(chunks)
+        if resp.json().get("failures"):
+            raise VectorStoreError("Elasticsearch could not delete old chunks.")
+
+    async def list_document_ids(self, *, tenant: str, source_id: str) -> set[str]:
+        composite: dict = {
+            "size": 1000,
+            "sources": [{"id": {"terms": {"field": "document_id"}}}],
+        }
+        body = {
+            "size": 0,
+            "query": {
+                "bool": {
+                    "filter": [{"term": {"tenant": tenant}}, {"term": {"source_id": source_id}}]
+                }
+            },
+            "aggs": {"documents": {"composite": composite}},
+        }
+        found: set[str] = set()
+        while True:
+            resp = await self._http.post(
+                f"{self._base}/{self._index}/_search",
+                headers=self._headers,
+                json=body,
+                timeout=self._timeout,
+            )
+            if resp.status_code == 404:
+                return found
+            resp.raise_for_status()
+            page = resp.json()["aggregations"]["documents"]
+            found.update(str(bucket["key"]["id"]) for bucket in page["buckets"])
+            if "after_key" not in page:
+                return found
+            composite["after"] = page["after_key"]
 
     async def search(
         self,

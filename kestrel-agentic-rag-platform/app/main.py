@@ -22,9 +22,11 @@ from app.llm.vision import create_vision_client
 from app.orchestrator.orchestrator import Orchestrator
 from app.repositories.base import DocumentRepository
 from app.repositories.factory import create_document_repository
+from app.retrieval.reranker import create_reranker
 from app.services.answer_service import AnswerService
 from app.services.retrieval_service import RetrievalService
 from app.tools.base import Tools
+from app.workers.ingestion_worker import IngestionJobManager
 
 
 def create_app(
@@ -43,8 +45,14 @@ def create_app(
             embeddings = create_embedding_client(settings, http)
             vision = create_vision_client(settings, http)
             repo = repository or create_document_repository(settings, http, embeddings)
+            reranker = create_reranker(settings, http, llm)
 
-            retrieval = RetrievalService(repo, settings.retrieval_top_k)
+            retrieval = RetrievalService(
+                repo,
+                settings.retrieval_top_k,
+                reranker=reranker,
+                candidate_multiplier=settings.rerank_candidate_multiplier,
+            )
             app.state.answer_service = AnswerService(
                 Orchestrator(
                     QueryRewriter(llm),
@@ -55,22 +63,35 @@ def create_app(
                     agent_timeout_seconds=settings.agent_timeout_seconds,
                 )
             )
-            app.state.ingestion_pipeline = IngestionPipeline(
+            pipeline = IngestionPipeline(
                 settings=settings,
-                connectors=ConnectorRegistry(http),
+                connectors=ConnectorRegistry(http, settings.ingestion_max_file_bytes),
                 parser=DocumentParser(
                     max_file_bytes=settings.ingestion_max_file_bytes,
                     parse_images=settings.ingestion_parse_images,
                     vision_client=vision,
+                    max_images=settings.ingestion_max_images_per_file,
+                    image_concurrency=settings.vision_max_concurrency,
+                    parser_backend=settings.parser_backend,
+                    unstructured_strategy=settings.unstructured_strategy,
+                    unstructured_api_url=settings.unstructured_api_url,
+                    unstructured_api_key=settings.unstructured_api_key.get_secret_value(),
                 ),
                 embeddings=embeddings,
                 repository=repo,
             )
+            app.state.ingestion_pipeline = pipeline
+            job_manager = IngestionJobManager(
+                pipeline, concurrency=settings.ingestion_worker_concurrency
+            )
+            await job_manager.start()
+            app.state.ingestion_jobs = job_manager
             database = Database(settings) if settings.database_url.get_secret_value() else None
             app.state.database = database
             try:
                 yield
             finally:
+                await job_manager.stop()
                 if database:
                     await database.close()
 

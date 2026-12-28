@@ -7,6 +7,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.exceptions import ConfigurationError, LLMError
+from app.llm.providers.openai_compatible import chat_limits
 
 logger = logging.getLogger(__name__)
 
@@ -28,14 +29,16 @@ class OpenAIVisionClient(BaseVisionClient):
     provider_name = "openai"
 
     def __init__(self, settings: Settings, http: httpx.AsyncClient) -> None:
-        key = settings.openai_api_key.get_secret_value() or settings.llm_api_key.get_secret_value()
+        key = settings.openai_api_key.get_secret_value()
         if not key:
             raise ConfigurationError("openai_api_key is required for OpenAI vision.")
         self._http = http
         self._url = f"{settings.openai_base_url.rstrip('/')}/chat/completions"
         self._model = settings.openai_vision_model
         self._timeout = settings.llm_timeout_seconds
-        self._semaphore = asyncio.Semaphore(settings.llm_max_concurrency)
+        self._semaphore = asyncio.Semaphore(settings.vision_max_concurrency)
+        self._limits = chat_limits(self._url, settings.vision_max_output_tokens, 0.0,
+                                   settings.openai_reasoning_effort)
         self._headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
@@ -57,8 +60,7 @@ class OpenAIVisionClient(BaseVisionClient):
                     ],
                 }
             ],
-            "max_tokens": 300,
-            "temperature": 0.0,
+            **self._limits,
         }
         async with self._semaphore:
             response = await self._http.post(
@@ -75,14 +77,15 @@ class GeminiVisionClient(BaseVisionClient):
     provider_name = "gemini"
 
     def __init__(self, settings: Settings, http: httpx.AsyncClient) -> None:
-        key = settings.gemini_api_key.get_secret_value() or settings.llm_api_key.get_secret_value()
+        key = settings.gemini_api_key.get_secret_value()
         if not key:
             raise ConfigurationError("gemini_api_key is required for Gemini vision.")
         self._http = http
         base = settings.gemini_base_url.rstrip("/")
         self._url = f"{base}/v1beta/models/{settings.gemini_vision_model}:generateContent"
         self._timeout = settings.llm_timeout_seconds
-        self._semaphore = asyncio.Semaphore(settings.llm_max_concurrency)
+        self._max_tokens = settings.vision_max_output_tokens
+        self._semaphore = asyncio.Semaphore(settings.vision_max_concurrency)
         self._headers = {
             "x-goog-api-key": key,
             "Content-Type": "application/json",
@@ -100,7 +103,7 @@ class GeminiVisionClient(BaseVisionClient):
                     ],
                 }
             ],
-            "generationConfig": {"maxOutputTokens": 300, "temperature": 0.0},
+            "generationConfig": {"maxOutputTokens": self._max_tokens, "temperature": 0.0},
         }
         async with self._semaphore:
             response = await self._http.post(
@@ -126,6 +129,7 @@ class PriorityVisionClient(BaseVisionClient):
         self.provider_name = clients[0].provider_name
 
     async def describe_image(self, image_bytes: bytes, mime_type: str) -> str:
+        last_error: Exception | None = None
         for client in self._clients:
             try:
                 text = await client.describe_image(image_bytes, mime_type)
@@ -137,6 +141,9 @@ class PriorityVisionClient(BaseVisionClient):
                     client.provider_name,
                     exc,
                 )
+                last_error = exc
+        if last_error:
+            raise LLMError("No vision provider could read the image.") from last_error
         return ""
 
 

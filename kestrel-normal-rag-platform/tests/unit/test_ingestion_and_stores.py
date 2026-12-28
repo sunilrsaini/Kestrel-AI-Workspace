@@ -2,14 +2,15 @@ import io
 from email.message import EmailMessage
 from pathlib import Path
 
-import fitz
 import httpx
 import openpyxl
 import pytest
 from docx import Document as DocxDocument
 from docx.shared import Inches
+from PIL import Image
 from pptx import Presentation
 from pptx.util import Inches as PptxInches
+from pypdf import PdfReader, PdfWriter
 
 from app.connectors.base import ConnectorConfig
 from app.connectors.registry import ConnectorRegistry
@@ -17,14 +18,9 @@ from app.core.config import Settings
 from app.ingestion.chunking.chunker import ProviderAwareChunker
 from app.ingestion.parsing.router import DocumentParser
 from app.ingestion.pipeline import IngestionPipeline
-from app.llm.embeddings import (
-    BaseEmbeddingClient,
-    PriorityEmbeddingClient,
-    create_embedding_client,
-)
+from app.llm.embeddings import BaseEmbeddingClient, create_embedding_client
 from app.llm.vision import BaseVisionClient
 from app.repositories.chroma import ChromaDocumentRepository
-from app.repositories.priority import PriorityVectorRepository
 
 # Minimal valid 1x1 PNG bytes
 TINY_PNG = (
@@ -32,6 +28,33 @@ TINY_PNG = (
     b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
     b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+
+
+def _pdf(*pages: str) -> bytes:
+    """A minimal PDF. Each page shows its text; an empty string draws a box, like a scan."""
+    count = len(pages)
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(count))
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {count} >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for index, text in enumerate(pages):
+        stream = f"BT /F1 12 Tf 72 700 Td ({text}) Tj ET" if text else "72 72 200 200 re f"
+        objects.append(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * index} 0 R >>"
+        )
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+    out, offsets = "%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n{body}\nendobj\n"
+    table = "".join(f"{offset:010d} 00000 n \n" for offset in offsets)
+    return (
+        f"{out}xref\n0 {len(objects) + 1}\n0000000000 65535 f \n{table}"
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{len(out)}\n%%EOF"
+    ).encode("latin-1")
 
 
 class FakeVision(BaseVisionClient):
@@ -55,27 +78,29 @@ class FakeEmbedding(BaseEmbeddingClient):
 
 
 @pytest.mark.anyio
-async def test_priority_embedding_respects_order_and_falls_back():
+async def test_priority_picks_one_embedding_provider_and_never_reuses_the_llm_key():
     async with httpx.AsyncClient() as http:
-        settings = Settings(
-            embedding_provider_priority=["gemini", "openai"],
-            openai_api_key="sk-test",
-            gemini_api_key="gm-test",
+        client = create_embedding_client(
+            Settings(
+                _env_file=None,
+                embedding_provider_priority=["gemini", "openai"],
+                openai_api_key="sk-test",
+                gemini_api_key="gm-test",
+            ),
+            http,
         )
-        client = create_embedding_client(settings, http)
-        assert client is not None
-        assert client.active_providers == ["gemini", "openai"]
-
-    fallback_client = PriorityEmbeddingClient(
-        [FakeEmbedding("openai", fail=True), FakeEmbedding("gemini", fail=False)]
-    )
-    vectors = await fallback_client.embed_texts(["hello"])
-    assert vectors == [[0.1, 0.2, 0.3, 0.4]]
+        assert client.provider_name == "gemini"
+        self_hosted = Settings(
+            _env_file=None, llm_api_key="private", openai_api_key="", gemini_api_key=""
+        )
+        assert create_embedding_client(self_hosted, http) is None
 
 
 @pytest.mark.anyio
 async def test_parsers_extract_text_and_embedded_images(tmp_path: Path):
-    parser = DocumentParser(parse_images=True, vision_client=FakeVision())
+    parser = DocumentParser(
+        parse_images=True, vision_client=FakeVision(), parser_backend="unstructured"
+    )
 
     # 1. Markdown
     md = tmp_path / "guide.md"
@@ -108,6 +133,7 @@ async def test_parsers_extract_text_and_embedded_images(tmp_path: Path):
     doc.add_picture(io.BytesIO(TINY_PNG), width=Inches(1.0))
     doc.save(str(docx_path))
     parsed_docx = await parser.parse(docx_path)
+    assert parsed_docx.metadata["parser"] == "unstructured"
     assert len(parsed_docx.images) == 1
     assert "Diagram showing" in parsed_docx.full_text()
 
@@ -119,21 +145,19 @@ async def test_parsers_extract_text_and_embedded_images(tmp_path: Path):
     slide.shapes.add_picture(io.BytesIO(TINY_PNG), PptxInches(1), PptxInches(2))
     prs.save(str(pptx_path))
     parsed_pptx = await parser.parse(pptx_path)
+    assert parsed_pptx.metadata["parser"] == "unstructured"
     assert len(parsed_pptx.images) == 1
     assert "Slide Title" in parsed_pptx.full_text()
     assert "Diagram showing" in parsed_pptx.full_text()
 
     # 6. PDF (.pdf) with embedded image
     pdf_path = tmp_path / "sample.pdf"
-    pdf = fitz.open()
-    page = pdf.new_page()
-    page.insert_text((72, 72), "PDF body text")
-    page.insert_image(fitz.Rect(72, 100, 140, 168), stream=TINY_PNG)
-    pdf.save(str(pdf_path))
-    pdf.close()
+    pdf_path.write_bytes(_pdf("Customers may request a refund within 30 days.", ""))
     parsed_pdf = await parser.parse(pdf_path)
-    assert len(parsed_pdf.images) == 1
-    assert "PDF body text" in parsed_pdf.full_text()
+    assert parsed_pdf.metadata["parser"] == "unstructured"
+    # The second page has no text, so it is rendered and read as an image.
+    assert [image.location for image in parsed_pdf.images] == ["page 2"]
+    assert "refund within 30 days" in parsed_pdf.full_text()
     assert "Diagram showing" in parsed_pdf.full_text()
 
     # 7. Email (.eml) with inline image
@@ -151,6 +175,55 @@ async def test_parsers_extract_text_and_embedded_images(tmp_path: Path):
 
 
 @pytest.mark.anyio
+async def test_scanned_pdf_without_vision_is_incomplete(tmp_path: Path):
+    pdf_path = tmp_path / "scanned.pdf"
+    pdf_path.write_bytes(_pdf(""))
+
+    parsed = await DocumentParser(parser_backend="unstructured").parse(pdf_path)
+
+    assert parsed.metadata["parser"] == "unstructured"
+    assert parsed.images
+    assert parsed.incomplete
+    assert any("Images were not read" in warning for warning in parsed.warnings)
+
+
+@pytest.mark.anyio
+async def test_empty_vision_result_is_incomplete(tmp_path: Path):
+    class EmptyVision(BaseVisionClient):
+        provider_name = "empty"
+
+        async def describe_image(self, image_bytes: bytes, mime_type: str) -> str:
+            return ""
+
+    image = tmp_path / "image.png"
+    image.write_bytes(TINY_PNG)
+    parsed = await DocumentParser(vision_client=EmptyVision()).parse(image)
+
+    assert parsed.incomplete
+    assert any("could not be read" in warning for warning in parsed.warnings)
+
+
+@pytest.mark.anyio
+async def test_pdf_embedded_image_is_read_with_unstructured(tmp_path: Path):
+    image_pdf = io.BytesIO()
+    Image.new("RGB", (20, 20), "red").save(image_pdf, format="PDF")
+    writer = PdfWriter()
+    writer.add_page(PdfReader(io.BytesIO(_pdf("Some readable text is present on this page."))).pages[0])
+    writer.pages[0].merge_page(PdfReader(io.BytesIO(image_pdf.getvalue())).pages[0])
+    pdf_path = tmp_path / "with-image.pdf"
+    with pdf_path.open("wb") as file:
+        writer.write(file)
+
+    parsed = await DocumentParser(
+        parser_backend="unstructured", vision_client=FakeVision()
+    ).parse(pdf_path)
+
+    assert parsed.metadata["parser"] == "unstructured"
+    assert "readable text" in parsed.full_text()
+    assert parsed.images and "Diagram showing" in parsed.full_text()
+
+
+@pytest.mark.anyio
 async def test_ingestion_pipeline_with_chromadb_mock(tmp_path: Path):
     source_dir = tmp_path / "docs"
     source_dir.mkdir()
@@ -164,6 +237,8 @@ async def test_ingestion_pipeline_with_chromadb_mock(tmp_path: Path):
         if request.url.path.endswith("/upsert"):
             upserted_payloads.append(request.read().decode("utf-8"))
             return httpx.Response(201, json={})
+        if request.url.path.endswith("/get"):
+            return httpx.Response(200, json={"ids": [], "metadatas": []})
         if request.url.path.endswith("/query"):
             return httpx.Response(
                 200,
@@ -178,8 +253,7 @@ async def test_ingestion_pipeline_with_chromadb_mock(tmp_path: Path):
     async with httpx.AsyncClient(transport=transport) as http:
         settings = Settings(chromadb_url="http://chromadb:8000", ingestion_parse_images=False)
         emb = FakeEmbedding("openai")
-        chroma = ChromaDocumentRepository(settings, http, emb)
-        repo = PriorityVectorRepository([chroma])
+        repo = ChromaDocumentRepository(settings, http, emb)
         pipeline = IngestionPipeline(
             settings=settings,
             connectors=ConnectorRegistry(http),

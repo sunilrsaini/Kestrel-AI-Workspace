@@ -109,13 +109,19 @@ uvicorn app.main:app --reload --port 8100
 | Setting | Purpose |
 | --- | --- |
 | `INTERNAL_PUBLIC_KEY` | Public key of the Application Server. Answers are refused until it is set |
-| `LLM_PROVIDER` | `echo` (default, no model), `openai_compatible` or `gemini` |
+| `LLM_PROVIDER` | `auto` (default: priority list if an OpenAI or Gemini key is set, else `echo`), `echo`, `openai_compatible` or `gemini` |
 | `LLM_BASE_URL` | Model server address (required for `openai_compatible`) |
 | `LLM_API_KEY` | Provider key (required for `gemini`) |
 | `LLM_MODEL` | Model name |
 
 `gemini` sends questions and evidence to an external service. Use `openai_compatible` with a
 self-hosted model to keep data on premises.
+
+## Ingestion
+
+Works the same as in the Normal RAG service: see its
+[ingestion guide](../kestrel-normal-rag-platform/README.md#ingestion). Without a vector store URL, the
+repository is in memory and starts empty.
 
 ## PostgreSQL connections
 
@@ -152,6 +158,6 @@ One provider is active per deployment.
 
 ## Not yet implemented
 
-- Vector and keyword search (the repository is in memory and starts empty)
-- Ingestion, reranking, and real web search, API and database tools
+- Reranking, hybrid search for ChromaDB and Qdrant, and real web search, API and database tools
+- Background ingestion jobs and native S3, Azure, SharePoint, Confluence and database connectors
 - Cancel, compare and capabilities endpoints; usage and suggestion events

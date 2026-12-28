@@ -9,6 +9,7 @@ from app.db.database import Database
 from app.ingestion.pipeline import IngestionPipeline
 from app.schemas.context import InternalContext
 from app.services.answer_service import AnswerService
+from app.workers.ingestion_worker import IngestionJobManager
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -21,6 +22,10 @@ def get_answer_service(request: Request) -> AnswerService:
 
 def get_ingestion_pipeline(request: Request) -> IngestionPipeline:
     return request.app.state.ingestion_pipeline
+
+
+def get_ingestion_job_manager(request: Request) -> IngestionJobManager:
+    return request.app.state.ingestion_jobs
 
 
 def get_database(request: Request) -> Database | None:

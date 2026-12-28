@@ -23,6 +23,11 @@ class DatabaseUnavailableError(AppError):
     title = "Database unavailable"
 
 
+class VectorStoreError(AppError):
+    status_code = 502
+    title = "Vector store request failed"
+
+
 class LLMError(AppError):
     status_code = 502
     title = "Model request failed"

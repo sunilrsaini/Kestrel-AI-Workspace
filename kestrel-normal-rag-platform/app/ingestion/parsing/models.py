@@ -28,6 +28,10 @@ class ParsedDocument:
     sections: list[ParsedSection] = field(default_factory=list)
     images: list[ExtractedImage] = field(default_factory=list)
     metadata: dict[str, str] = field(default_factory=dict)
+    attachments: list[tuple[str, bytes]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    # True when some content could not be read, so earlier chunks must not be removed.
+    incomplete: bool = False
 
     def full_text(self) -> str:
         parts: list[str] = []

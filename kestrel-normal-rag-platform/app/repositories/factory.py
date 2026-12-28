@@ -1,3 +1,5 @@
+import re
+
 import httpx
 
 from app.core.config import Settings
@@ -7,8 +9,13 @@ from app.repositories.base import DocumentRepository
 from app.repositories.chroma import ChromaDocumentRepository
 from app.repositories.elasticsearch import ElasticsearchDocumentRepository
 from app.repositories.in_memory import InMemoryDocumentRepository
-from app.repositories.priority import PriorityVectorRepository
 from app.repositories.qdrant import QdrantDocumentRepository
+
+
+def _index_name(base: str, embeddings: BaseEmbeddingClient) -> str:
+    """One index per embedding model, so vectors from different models never mix."""
+    name = f"{base}_{embeddings.provider_name}_{embeddings.model}_{embeddings.dimensions}"
+    return re.sub(r"[^a-z0-9._-]+", "-", name.lower())
 
 
 def create_document_repository(
@@ -16,22 +23,30 @@ def create_document_repository(
     http: httpx.AsyncClient,
     embedding_client: BaseEmbeddingClient | None,
 ) -> DocumentRepository:
-    """Build priority-ordered vector repository, or InMemoryDocumentRepository if unconfigured."""
-    if embedding_client is None:
-        return InMemoryDocumentRepository()
+    """Use the first configured store in priority order, for both writes and searches.
 
+    There is no runtime failover: a second store would hold different documents.
+    """
     builders = {
-        "chromadb": ChromaDocumentRepository,
-        "qdrant": QdrantDocumentRepository,
-        "elasticsearch": ElasticsearchDocumentRepository,
+        "chromadb": (ChromaDocumentRepository, "chromadb_url", "chromadb_collection"),
+        "qdrant": (QdrantDocumentRepository, "qdrant_url", "qdrant_collection"),
+        "elasticsearch": (
+            ElasticsearchDocumentRepository, "elasticsearch_url", "elasticsearch_index"
+        ),
     }
-    stores: list[DocumentRepository] = []
+    configured = []
     for name in settings.vector_store_priority:
-        builder = builders.get(name.strip().lower())
-        if builder is None:
-            continue
-        try:
-            stores.append(builder(settings, http, embedding_client))
-        except ConfigurationError:
-            continue
-    return PriorityVectorRepository(stores) if stores else InMemoryDocumentRepository()
+        entry = builders.get(name.strip().lower())
+        if entry is None:
+            raise ConfigurationError(f"Unknown vector store: {name}")
+        if getattr(settings, entry[1]).strip():
+            configured.append(entry)
+    if not configured:
+        return InMemoryDocumentRepository()
+    if embedding_client is None:
+        raise ConfigurationError("A vector store is configured but no embedding API key is set.")
+    builder, _, name_field = configured[0]
+    named = settings.model_copy(
+        update={name_field: _index_name(getattr(settings, name_field), embedding_client)}
+    )
+    return builder(named, http, embedding_client)

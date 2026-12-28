@@ -14,26 +14,26 @@ logger = logging.getLogger(__name__)
 
 
 def _openai_settings(settings: Settings) -> Settings:
-    key = settings.openai_api_key.get_secret_value() or settings.llm_api_key.get_secret_value()
+    key = settings.openai_api_key.get_secret_value()
     if not key:
         raise ConfigurationError("openai_api_key is required.")
     return settings.model_copy(
         update={
             "llm_base_url": settings.openai_base_url,
-            "llm_api_key": key,
+            "llm_api_key": settings.openai_api_key,
             "llm_model": settings.openai_chat_model,
         }
     )
 
 
 def _gemini_settings(settings: Settings) -> Settings:
-    key = settings.gemini_api_key.get_secret_value() or settings.llm_api_key.get_secret_value()
+    key = settings.gemini_api_key.get_secret_value()
     if not key:
         raise ConfigurationError("gemini_api_key is required.")
     return settings.model_copy(
         update={
             "llm_base_url": settings.gemini_base_url,
-            "llm_api_key": key,
+            "llm_api_key": settings.gemini_api_key,
             "llm_model": settings.gemini_chat_model,
         }
     )

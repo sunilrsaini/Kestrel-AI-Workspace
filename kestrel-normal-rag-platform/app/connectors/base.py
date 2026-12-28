@@ -11,7 +11,8 @@ class ConnectorConfig:
     connector_type: str  # local, third_party_api, s3, azure_blob, sharepoint, confluence, database
     tenant: str
     enabled: bool = True
-    settings: dict[str, str] = field(default_factory=dict)
+    settings: dict[str, str] = field(default_factory=dict, repr=False)
+    sync_deletions: bool = False
 
 
 @dataclass(frozen=True, slots=True)
